@@ -68,7 +68,7 @@ export async function searchPhoton(
  * @param marginFrac fractional margin added to each side of a real extent
  * @param minHalfDeg minimum half-span (deg) so a bare point still loads area
  * @param maxSpanDeg maximum total span (deg) per axis; larger extents clamp to
- *   this around the center
+ *   this around the place's point
  */
 export function resultToBbox(
   r: GeoResult,
@@ -78,13 +78,17 @@ export function resultToBbox(
     maxSpanDeg = 3.0,
   }: { marginFrac?: number; minHalfDeg?: number; maxSpanDeg?: number } = {},
 ): [number, number, number, number] {
-  const [cx, cy] = r.center;
+  let [cx, cy] = r.center;
   let halfW: number;
   let halfH: number;
   if (r.bbox) {
     const [w, s, e, n] = r.bbox;
     halfW = (Math.abs(e - w) / 2) * (1 + marginFrac);
     halfH = (Math.abs(n - s) / 2) * (1 + marginFrac);
+    // The place's point is rarely the middle of its extent, so center on the
+    // extent to cover all of it. An axis that gets clamped keeps the point.
+    if (halfW <= maxSpanDeg / 2) cx = (w + e) / 2;
+    if (halfH <= maxSpanDeg / 2) cy = (s + n) / 2;
   } else {
     halfW = minHalfDeg;
     halfH = minHalfDeg;

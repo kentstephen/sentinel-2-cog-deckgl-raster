@@ -12,10 +12,8 @@ export default defineConfig({
   // Pre-bundling rewrites `new URL("./worker.js", import.meta.url)` inside
   // `@developmentseed/geotiff/dist/pool/pool.js` to a path the optimizer
   // can't serve, so the decode worker pool fails to start and every tile
-  // decode silently goes nowhere. Excluding keeps the original module URL
-  // intact.
+  // decode fails. Excluding keeps the original module URL intact.
   optimizeDeps: {
-    esbuildOptions: { target: "esnext" },
     exclude: ["@developmentseed/geotiff"],
   },
 });

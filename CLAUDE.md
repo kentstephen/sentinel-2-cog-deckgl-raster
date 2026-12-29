@@ -17,8 +17,8 @@ Forked from `cdl-lonboard-05-2026` (USDA CDL on MPC). See
 `.claude/memory/MEMORY.md` for the full stack/footgun retrospective that
 carried over. The lift was small because:
 
-- **Same client stack** — deck.gl-raster 0.7, deck.gl-geotiff 0.7,
-  @developmentseed/geotiff 0.7, MapboxOverlay on maplibre, react-map-gl v8.
+- **Same client stack**: deck.gl-raster, deck.gl-geotiff and
+  @developmentseed/geotiff (now 0.10), MapboxOverlay on maplibre, react-map-gl v8.
 - **Simpler render pipeline** — Sentinel-2 TCI is already a 3-band uint8 RGB
   visualization product, so no palette LUT, no class-code shader, no
   category filter. Just `CreateTexture` + a tiny `discard-black` shader for
@@ -74,9 +74,17 @@ in `src/App.tsx`. (TODO: viewport-driven STAC refetch.)
 - **TCI fill is 0,0,0.** The shader discards `r+g+b < 0.01` so the basemap
   shows through. Don't treat (0,0,0) as a real pixel.
 - **400 MB COGs.** First-touch header reads are bigger than CDL. If the
-  initial viewport feels sluggish, that's the `geotiffCache` warming up.
-- **MosaicLayer maxCacheSize=0** — header data lives in the module-level
-  `geotiffCache`, not the TileLayer cache. Same pattern as naip-mosaic.
+  initial viewport feels sluggish, that's the headers loading.
+- **Keep maplibre-gl on 5.x and deck.gl/luma.gl on 9.4.** The
+  `@developmentseed/*` 0.10 packages need deck.gl `^9.4`, and
+  `@deck.gl/mapbox` 9.4 reads `map.transform`, which maplibre-gl 6 removed:
+  no imagery draws. Move all three together once they support deck.gl 10.
+- **MosaicLayer has no draw order for overlapping items.** Each tile comes back
+  as two annual composites, so `App.tsx` stacks two mosaics: the backfill year
+  below, the picked year on top.
+- **`getTileData` owns its textures.** COGLayer frees only the ones it makes,
+  so `onTileUnload` destroys ours. Pass its `pool` option to `fetchTile` too,
+  or tiles decode on the main thread.
 - **CORS verified open** (Nov 2026) on both `stac.earthgenome.org` and
   `data.source.coop`. If that ever changes, fall back to a baked
   `items.json`.

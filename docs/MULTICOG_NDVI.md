@@ -175,11 +175,10 @@ Likely shape if we build it:
   is uint16 in 0..10000 (typical scaled SR), `LinearRescale 0→3000`
   matches TCI's brightness range roughly. If it's already 0..1 float, drop
   the 10000 scale factor.
-- **No shared GeoTIFF cache.** Our existing module-level `geotiffCache`
-  doesn't apply — `MultiCOGLayer` accepts only URLs and opens its own
-  `GeoTIFF.fromUrl`. Toggling modes that share `B04` will re-open the
-  header. Acceptable for v1; if it bites, fork MultiCOGLayer or PR an
-  injectable loader upstream.
+- **Opened sources.** Since deck.gl-geotiff 0.10, `getSource` opens the bands
+  with `MultiCOGSource.open` and MosaicLayer caches the result. Switching modes
+  opens them again, but the header bytes come from the shared range reader's
+  memory cache.
 - **Header-read fan-out.** RGB mode = 3 bands × ~30 Netherlands items =
   ~90 small header reads on first paint. NDVI = 2 × ~30 = ~60. Lower than
   it sounds because headers are small Range reads, but front-loaded.

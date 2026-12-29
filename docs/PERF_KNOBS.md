@@ -29,9 +29,6 @@ pool?: DecoderPool
 
 - No prefetch (hover or neighbour-tile).
 - No "always use level z+1" override.
-- No way to hand `MultiCOGLayer` an already-opened `GeoTIFF` — only
-  URLs. Header warming externally only helps if `chunkd`'s HTTP cache
-  catches the second open.
 
 ## Decision
 

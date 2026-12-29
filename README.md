@@ -150,7 +150,7 @@ RGB asset vs. separate per-band COGs), copy that example's layer + pipeline
 shape, then swap the STAC endpoint and asset keys. `docs/MULTICOG_NDVI.md`
 records exactly which findings from each example carried into this app.
 
-> The `0.7` line moves fast and the shader-pipeline shape has changed across
+> The `0.x` line moves fast and the shader-pipeline shape has changed across
 > minor versions — **check the latest from those repos before you start**; the
 > snippets here are pinned to specific versions.
 
@@ -208,18 +208,17 @@ RGB channels before the user pipeline runs.
 - [`@developmentseed/geotiff`](https://github.com/developmentseed/deck.gl-raster/tree/main/packages/geotiff)
   — COG reader and decode worker pool.
 - [`@developmentseed/proj`](https://github.com/developmentseed/deck.gl-raster/tree/main/packages/proj)
-  — EPSG resolver (collection is EPSG:3857 already, but the layers
-    want one).
-- [`@chunkd/source-http`](https://github.com/blacha/chunkd) — HTTP Range
-  source under the hood.
+  : EPSG resolver, used by the layers (collection is EPSG:3857 already).
 
 > The four `@developmentseed/*` packages above all live in the one
 > [`deck.gl-raster` monorepo](https://github.com/developmentseed/deck.gl-raster)
 > (under `packages/`), not separate repos.
-- deck.gl 9.3 + luma.gl 9.3 + maplibre-gl 5 + react-map-gl 8 + React 19.
+- deck.gl 9.4 + luma.gl 9.4 + maplibre-gl 5 + react-map-gl 8 + React 19.
+  Held there for now: the `@developmentseed/*` 0.10 packages need deck.gl
+  `^9.4`, and `@deck.gl/mapbox` 9.4 draws nothing on maplibre-gl 6.
 
 **Please check the latest from those Dev Seed repos before you start
-developing** — the `0.7` line is moving fast, the shader-pipeline shape
+developing**: the `0.x` line is moving fast, the shader-pipeline shape
 has changed across minor versions, and the working snippet in this app
 is pinned to specific versions.
 
@@ -292,7 +291,7 @@ Web Mercator and the composites/indices are GPU-side. The git history
 of the predecessor (`cdl-lonboard-05-2026`) has all of it if it's ever
 needed back.
 
-`loadGeotiff.ts`, `getTileData.ts`, and `renderTile.ts` implement the
+`getTileData.ts` and `renderTile.ts` implement the
 per-tile custom-loader path used by **RGB** (one COGLayer per item on the TCI
 asset). Index modes don't use them — MultiCOGLayer owns its own tile loading.
 

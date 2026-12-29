@@ -56,10 +56,12 @@ export function loadColorPrefs(): ColorPrefs {
         ? (p.ndviColormap as NdviColormap)
         : DEFAULT_NDVI_COLORMAP;
     const r = Array.isArray(p.ndviRange) ? p.ndviRange : DEFAULT_NDVI_RANGE;
+    const lo = num(r[0], DEFAULT_NDVI_RANGE[0]);
+    const hi = num(r[1], DEFAULT_NDVI_RANGE[1]);
     return {
       rgbGain: num(p.rgbGain, DEFAULT_RGB_GAIN),
       ndviColormap: cmap,
-      ndviRange: [num(r[0], DEFAULT_NDVI_RANGE[0]), num(r[1], DEFAULT_NDVI_RANGE[1])],
+      ndviRange: lo >= -1 && hi <= 1 && lo < hi ? [lo, hi] : DEFAULT_NDVI_RANGE,
       ndviScale: num(p.ndviScale, DEFAULT_NDVI_SCALE),
       ndviReversed: p.ndviReversed === true,
       smoothing: p.smoothing === true,

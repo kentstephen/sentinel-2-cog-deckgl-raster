@@ -1,19 +1,22 @@
 import type { GetTileDataOptions } from "@developmentseed/deck.gl-geotiff";
-import type { GeoTIFF, Overview } from "@developmentseed/geotiff";
+import type { DecoderPool, GeoTIFF, Overview } from "@developmentseed/geotiff";
 import type { Texture } from "@luma.gl/core";
-import { reportFailed } from "./loadStats";
+import type { LoadBoard } from "./loadStats";
 
 async function fetchTileWithRetry(
   image: GeoTIFF | Overview,
   x: number,
   y: number,
   signal: AbortSignal | undefined,
+  pool: DecoderPool,
+  board: LoadBoard,
+  itemId: string,
   attempts = 3,
 ) {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
-      return await image.fetchTile(x, y, { signal, boundless: false });
+      return await image.fetchTile(x, y, { signal, pool, boundless: false });
     } catch (err) {
       if (signal?.aborted) throw err;
       lastErr = err;
@@ -23,31 +26,29 @@ async function fetchTileWithRetry(
     }
   }
   console.error(`[tile] giving up on tile ${x},${y}`, lastErr);
-  // Surface terminal decode failures to the in-panel scoreboard, not just the
-  // console. Aborts (AOI/mode change) are expected churn, not failures.
-  if (!signal?.aborted) {
-    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-    reportFailed(`tile ${x},${y}`, msg);
-  }
+  // Surface it on the in-panel scoreboard too, not just the console.
+  board.tileFailed(`${itemId} tile ${x},${y} (${image.width}px wide level)`, lastErr);
   throw lastErr;
 }
 
 export type S2TileData = {
   width: number;
   height: number;
+  byteLength: number;
   texture: Texture;
 };
 
 export async function getTileData(
   image: GeoTIFF | Overview,
   options: GetTileDataOptions,
+  { board, itemId }: { board: LoadBoard; itemId: string },
   // Texture magnification filter. "nearest" = honest 10 m blocks past native
   // zoom; "linear" = smooth (interpolated, no added detail). Toggleable from
   // the panel so the two can be compared at the same zoom.
   filter: "nearest" | "linear" = "nearest",
 ): Promise<S2TileData> {
-  const { device, x, y, signal } = options;
-  const tile = await fetchTileWithRetry(image, x, y, signal);
+  const { device, x, y, signal, pool } = options;
+  const tile = await fetchTileWithRetry(image, x, y, signal, pool, board, itemId);
   const { array } = tile;
   const { width, height } = array;
 
@@ -81,5 +82,5 @@ export async function getTileData(
     },
   });
 
-  return { width, height, texture };
+  return { width, height, byteLength: rgba.byteLength, texture };
 }

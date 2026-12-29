@@ -1,7 +1,9 @@
 import {
   COGLayer,
+  COGSource,
   MosaicLayer,
   MultiCOGLayer,
+  MultiCOGSource,
 } from "@developmentseed/deck.gl-geotiff";
 import {
   COLORMAP_INDEX,
@@ -9,28 +11,20 @@ import {
   decodeColormapSprite,
 } from "@developmentseed/deck.gl-raster/gpu-modules";
 import colormapsPngUrl from "@developmentseed/deck.gl-raster/gpu-modules/colormaps.png";
-import { epsgResolver } from "@developmentseed/proj";
-import type { GeoTIFF } from "@developmentseed/geotiff";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import type { Device, Texture } from "@luma.gl/core";
 import "maplibre-gl/dist/maplibre-gl.css";
 import * as RadixSlider from "@radix-ui/react-slider";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Map as MaplibreMap,
   Marker,
   useControl,
 } from "react-map-gl/maplibre";
-import type { MapRef } from "react-map-gl/maplibre";
+import type { MapMouseEvent, MapRef } from "react-map-gl/maplibre";
 
-import { fetchStacItems, type PartialSTACItem } from "./stac";
-import {
-  reportFailed,
-  reportLoaded,
-  resetStats,
-  subscribeStats,
-  type StatsSnapshot,
-} from "./loadStats";
+import { fetchStacItems, normalizeBbox, type PartialSTACItem } from "./stac";
+import { LoadBoard, type StatsSnapshot } from "./loadStats";
 import { resultToBbox, type GeoResult } from "./geocode";
 import { loadColorPrefs, saveColorPrefs } from "./prefs";
 import {
@@ -39,7 +33,6 @@ import {
   isCartoColormap,
 } from "./cartoColormaps";
 import { PlaceSearch } from "./PlaceSearch";
-import { loadGeoTIFF } from "./loadGeotiff";
 import { getTileData, type S2TileData } from "./getTileData";
 import { renderTile } from "./renderTile";
 import {
@@ -60,27 +53,6 @@ import {
 // RGB renders the precomposed 8-bit TCI COG via COGLayer; brightness is a
 // uniform ScaleColor gain (1.0 = faithful TCI), not a raw-band rescale.
 const DEFAULT_RGB_GAIN = 1.0;
-
-/**
- * Module-level cache of opened TCI GeoTIFFs keyed by URL (mirrors the
- * deck.gl-raster naip-mosaic example). Header reads are small; the GeoTIFF
- * instance is reused for the app's lifetime and shared across concurrent
- * callers via the cached promise. Kept outside MosaicLayer's TileLayer cache
- * so cheap header metadata isn't pinned to parent-tile lifetime. Uses our
- * loadGeoTIFF wrapper for the chunkd HEAD-size workaround. Evicts on rejection.
- */
-const geotiffCache = new Map<string, Promise<GeoTIFF>>();
-function getCachedGeoTIFF(url: string): Promise<GeoTIFF> {
-  let p = geotiffCache.get(url);
-  if (!p) {
-    p = loadGeoTIFF(url).catch((err) => {
-      geotiffCache.delete(url);
-      throw err;
-    });
-    geotiffCache.set(url, p);
-  }
-  return p;
-}
 
 // Years with CORS-open coverage on data.source.coop. The STAC collection
 // advertises 2018–2021 too but those items are hosted on a non-CORS bucket
@@ -104,8 +76,6 @@ function yearToDatetime(year: number): string {
   return `${year}-01-01T00:00:00Z/${year}-12-31T23:59:59Z`;
 }
 
-type LoadStats = { loaded: number; failed: number; failures: { url: string; err: string }[] };
-
 function DeckGLOverlay({
   layers,
   onDevice,
@@ -128,20 +98,6 @@ function DeckGLOverlay({
 export default function App() {
   const mapRef = useRef<MapRef>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  // Cache MultiCOGLayer `sources` records per (mode, source.id) so the SAME
-  // object reference is reused across brightness / colormap changes. MultiCOG
-  // checks `props.sources !== oldProps.sources` (multi-cog-layer.ts:309) and
-  // resets internal state on any mismatch — i.e. reopens GeoTIFFs and refetches
-  // tiles. Passing a fresh object each render was forcing a full refetch on
-  // every slider tick.
-  const sourcesCache = useRef(new Map<string, Record<string, { url: string }>>());
-  const modeGen = useRef(0);
-  const prevMode = useRef<RenderMode | null>(null);
-  // One AbortController per generation. Aborting on mode switch kills the
-  // old mode's in-flight band fetches so they stop hogging the (maxRequests-
-  // capped) scheduler — otherwise a backlog of pending NDVI reads can starve
-  // the new mode's requests and the switch appears to hang.
-  const genAbort = useRef<AbortController | null>(null);
   const [labelBeforeId, setLabelBeforeId] = useState<string | undefined>(undefined);
   const [stacItems, setStacItems] = useState<PartialSTACItem[]>([]);
   const [stacError, setStacError] = useState<string | null>(null);
@@ -169,20 +125,28 @@ export default function App() {
   const [marker, setMarker] = useState<{ lng: number; lat: number; label: string } | null>(null);
   const [showMarker, setShowMarker] = useState(false);
   const [drawing, setDrawing] = useState(false);
-  const [stats, setStats] = useState<LoadStats>({ loaded: 0, failed: 0, failures: [] });
   // Live map zoom, mirrored for the on-panel readout (diagnostic).
   const [zoom, setZoom] = useState<number>(9);
   // RGB texture magnification: false = nearest (blocky, honest 10 m pixels),
   // true = linear (smooth interpolation past native zoom). Experiment toggle.
   const [smoothing, setSmoothing] = useState<boolean>(initialPrefs.smoothing);
 
-  // Mirror the module-level load scoreboard into React state.
-  useEffect(() => subscribeStats(setStats), []);
+  // Fresh scoreboard whenever the source set or the render mode changes.
+  const board = useMemo(() => new LoadBoard(), [stacItems, mode]);
+  const stats = useSyncExternalStore(board.subscribe, board.getSnapshot);
 
   // Persist color/look prefs whenever they change, so they survive a reload.
   useEffect(() => {
     saveColorPrefs({ rgbGain, ndviColormap, ndviRange, ndviScale, ndviReversed, smoothing, year });
   }, [rgbGain, ndviColormap, ndviRange, ndviScale, ndviReversed, smoothing, year]);
+
+  // Forget the label layer along with the style it belongs to. Placing imagery
+  // before a layer the new style doesn't have is a MapLibre error; `styledata`
+  // finds the new one.
+  const toggleLabels = () => {
+    setLabelBeforeId(undefined);
+    setLabels((v) => !v);
+  };
 
   // Keyboard shortcuts (core set). Letter keys are ignored while typing in an
   // input/select; Esc works everywhere (also blurs/clears via the field's own
@@ -192,7 +156,7 @@ export default function App() {
       const t = e.target as HTMLElement | null;
       const typing =
         !!t &&
-        (t.tagName === "INPUT" ||
+        ((t.tagName === "INPUT" && (t as HTMLInputElement).type !== "range") ||
           t.tagName === "TEXTAREA" ||
           t.tagName === "SELECT" ||
           t.isContentEditable);
@@ -207,10 +171,13 @@ export default function App() {
           setShowMarker((v) => (marker ? !v : v));
           break;
         case "l":
-          setLabels((v) => !v);
+          toggleLabels();
           break;
         case "d":
           setDrawing((v) => !v);
+          break;
+        case "escape":
+          setDrawing(false);
           break;
       }
     };
@@ -221,20 +188,6 @@ export default function App() {
   const mapStyle = labels
     ? "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
     : "https://basemaps.cartocdn.com/gl/positron-nolabels-gl-style/style.json";
-
-  // Bump a generation on mode change so the MosaicLayer/MultiCOGLayer ids
-  // change, forcing deck.gl to fully unmount the old mode's layer tree
-  // instead of leaving stale tile-cache entries that keep rendering + fetching.
-  if (prevMode.current !== mode) {
-    if (prevMode.current !== null) modeGen.current += 1;
-    prevMode.current = mode;
-    sourcesCache.current.clear();
-    genAbort.current?.abort();
-    genAbort.current = new AbortController();
-  }
-  if (!genAbort.current) genAbort.current = new AbortController();
-  const gen = modeGen.current;
-  const genSignal = genAbort.current.signal;
 
   // Load + upload the cividis-bearing colormap sprite once the GPU device exists.
   useEffect(() => {
@@ -260,10 +213,6 @@ export default function App() {
     };
   }, [device]);
 
-  // Fresh scoreboard whenever the source set changes (AOI / year) or the render
-  // mode switches — stale per-AOI counts would otherwise carry over.
-  useEffect(() => resetStats(), [bbox, year, mode]);
-
   useEffect(() => {
     const ac = new AbortController();
     setStacItems([]);
@@ -287,7 +236,7 @@ export default function App() {
         .catch((err) => {
           if (err.name !== "AbortError") {
             console.error("[stac] fetch failed:", err);
-            setStacError(String(err.message ?? err));
+            setStacError(`STAC error: ${err.message ?? err}`);
           }
         });
     }, 400);
@@ -300,7 +249,7 @@ export default function App() {
   // Box drawn on the map (item 5): the [W,S,E,N] becomes the new STAC AOI,
   // mirroring lonboard's `selected_bounds`. No marker — the box is its own cue.
   const handleDrawBox = (bb: [number, number, number, number]) => {
-    setBbox(bb);
+    setBbox(normalizeBbox(bb));
     setMarker(null);
     setDrawing(false);
   };
@@ -328,7 +277,7 @@ export default function App() {
     const halfW = Math.min((e - w) / 2, maxHalf);
     const halfH = Math.min((n - s) / 2, maxHalf);
     setMarker(null);
-    setBbox([cx - halfW, cy - halfH, cx + halfW, cy + halfH]);
+    setBbox(normalizeBbox([cx - halfW, cy - halfH, cx + halfW, cy + halfH]));
   };
 
   // Snap the map back to plan view: bearing → north, pitch → flat.
@@ -338,7 +287,7 @@ export default function App() {
 
   const handlePickPlace = (r: GeoResult) => {
     const bb = resultToBbox(r);
-    setBbox(bb);
+    setBbox(normalizeBbox(bb));
     // Marker exists after a geocode but stays HIDDEN — the user reveals it via
     // SHOW MARKER / `M`. Do not auto-show on search.
     setMarker({ lng: r.center[0], lat: r.center[1], label: r.label });
@@ -354,6 +303,15 @@ export default function App() {
 
   const layers = useMemo(() => {
     if (stacItems.length === 0) return [];
+    // The no-labels style has no label layer to draw under.
+    const beforeId = labels ? labelBeforeId : undefined;
+    // MosaicLayer draws overlapping items in no set order, so the backfill
+    // composites get a mosaic of their own under the picked year's.
+    const isPickedYear = (item: PartialSTACItem) => item.id.includes(`_${year}-01-01_`);
+    const stack = [
+      { part: "backfill", data: stacItems.filter((item) => !isPickedYear(item)) },
+      { part: "year", data: stacItems.filter(isPickedYear) },
+    ];
 
     // RGB: render the single precomposed 3-band TCI COG per item through
     // COGLayer (the deck.gl-raster naip-mosaic pattern). One COG per item, so
@@ -361,45 +319,38 @@ export default function App() {
     // the old MultiCOGLayer (separate B04/B03/B02 files) produced. See
     // docs/SEAMS.md.
     if (mode === "rgb") {
-      const mosaic = new MosaicLayer<PartialSTACItem, GeoTIFF>({
-        id: `s2-mosaic-rgb-${gen}`,
-        sources: stacItems,
-        maxCacheSize: 0,
-        getSource: (source) => {
-          const url = source.assets.visual.href;
-          return getCachedGeoTIFF(url).then(
-            (g) => {
-              reportLoaded(url);
-              return g;
-            },
-            (e) => {
-              reportFailed(url, e instanceof Error ? e.message : String(e));
-              throw e;
-            },
-          );
+      return stack.map(({ part, data }) => new MosaicLayer<PartialSTACItem, COGSource>({
+        id: `s2-mosaic-rgb-${part}`,
+        data,
+        // @ts-expect-error beforeId is read by @deck.gl/mapbox
+        beforeId,
+        getSource: (item, options) => {
+          const url = item.assets.visual.href;
+          return board.track(item.id, url, options.signal, () => COGSource.open(url, options));
         },
-        renderSource: (source, { data }) =>
-          new COGLayer<S2TileData>({
-            // Smoothing is baked into each tile's texture sampler, so the id
-            // includes it — toggling forces deck to rebuild tiles with the new
-            // filter rather than reusing the cached (wrong-sampler) textures.
-            id: `s2-cog-rgb-${gen}-${smoothing ? "lin" : "near"}-${source.id}`,
-            geotiff: data,
-            epsgResolver,
-            getTileData: (image: any, opts: any) =>
-              getTileData(image, opts, smoothing ? "linear" : "nearest"),
-            renderTile: (tileData: S2TileData) => renderTile(tileData, rgbGain),
-            signal: genSignal,
-            refinementStrategy: "best-available",
-            maxRequests: 16,
-            // ScaleColor gain is closed over rgbGain; retrigger the cached
-            // per-tile renderPipeline when it changes.
-            updateTriggers: { renderTile: [rgbGain] },
-          } as any),
-        // @ts-expect-error beforeId is injected by @deck.gl/mapbox
-        beforeId: labelBeforeId,
-      });
-      return [mosaic];
+        // `track` already reported it; this stops deck.gl from logging it too.
+        onSourceError: () => {},
+        renderSource: (item, { source, subLayerProps }) =>
+          source
+            ? new COGLayer<S2TileData>({
+                ...subLayerProps,
+                source,
+                getTileData: (image, options) =>
+                  getTileData(image, options, { board, itemId: item.id }, smoothing ? "linear" : "nearest"),
+                renderTile: (tileData) => renderTile(tileData, rgbGain),
+                // COGLayer frees only the textures it creates, not ours.
+                onTileUnload: (tile) => tile.content?.texture.destroy(),
+                refinementStrategy: "best-available",
+                maxRequests: 16,
+                updateTriggers: {
+                  // The filter is baked into each tile's sampler.
+                  getTileData: [smoothing],
+                  // The gain is closed over by the cached per-tile pipeline.
+                  renderTile: [rgbGain],
+                },
+              })
+            : null,
+      }));
     }
 
     // Spectral indices: need a 2-band ratio, so keep the MultiCOGLayer composite
@@ -407,8 +358,7 @@ export default function App() {
     // per-edge brightness offsets).
     if (!colormapTexture) return [];
 
-    const bandSlots = bandSlotsFor(mode);
-    const composite = INDEX_COMPOSITE;
+    const { a, b } = bandSlotsFor(mode);
     const pipeline = buildRenderPipeline(mode, colormapTexture, {
       ndviColormap,
       colormapIndex: colormapIndexMap[ndviColormap],
@@ -417,51 +367,35 @@ export default function App() {
       ndviReversed,
     });
 
-    const mosaic = new MosaicLayer<PartialSTACItem, null>({
-      id: `s2-mosaic-${mode}-${gen}`,
-      sources: stacItems,
-      // Cache full MultiCOGLayer instances minimally — keeps stale per-mode
-      // sublayers from lingering across a mode switch.
-      maxCacheSize: 0,
-      // MultiCOGLayer fetches its own GeoTIFFs; MosaicLayer only needs each
-      // item's bbox (used internally for spatial indexing).
-      getSource: async () => null,
-      renderSource: (source) => {
-        const cacheKey = `${mode}-${source.id}`;
-        let sources = sourcesCache.current.get(cacheKey);
-        if (!sources) {
-          sources = Object.fromEntries(
-            Object.entries(bandSlots).map(([slot, bandKey]) => [
-              slot,
-              { url: source.assets[bandKey].href },
-            ]),
-          );
-          sourcesCache.current.set(cacheKey, sources);
-        }
-        return new MultiCOGLayer({
-          id: `s2-multi-${mode}-${gen}-${source.id}`,
-          sources,
-          composite,
-          renderPipeline: pipeline,
-          epsgResolver,
-          signal: genSignal,
-          // See docs/PERF_KNOBS.md for the full menu + drawbacks.
-          refinementStrategy: "best-available",
-          maxRequests: 16,
-          // Inner RasterTileLayer caches each tile's renderPipeline result
-          // (raster-tile-layer.ts:338 wires renderTile → renderSubLayers).
-          // Without this, colormap prop changes never reach already-rendered
-          // tiles.
-          updateTriggers: {
-            renderTile: [mode, ndviColormap, ndviRange[0], ndviRange[1], ndviScale, ndviReversed, colormapTexture],
-          },
-        } as any);
-      },
-      // @ts-expect-error beforeId is injected by @deck.gl/mapbox
-      beforeId: labelBeforeId,
-    });
-    return [mosaic];
-  }, [stacItems, labelBeforeId, mode, gen, colormapTexture, colormapIndexMap, rgbGain, smoothing, ndviColormap, ndviRange, ndviScale, ndviReversed]);
+    return stack.map(({ part, data }) => new MosaicLayer<PartialSTACItem, MultiCOGSource>({
+      id: `s2-mosaic-${mode}-${part}`,
+      data,
+      // @ts-expect-error beforeId is read by @deck.gl/mapbox
+      beforeId,
+      getSource: ({ id, assets }, options) =>
+        board.track(id, `${assets[a].href}\n${assets[b].href}`, options.signal, () =>
+          MultiCOGSource.open({ a: assets[a].href, b: assets[b].href }, options),
+        ),
+      onSourceError: () => {},
+      renderSource: (_item, { source, subLayerProps }) =>
+        source
+          ? new MultiCOGLayer({
+              ...subLayerProps,
+              source,
+              composite: INDEX_COMPOSITE,
+              renderPipeline: pipeline,
+              // See docs/PERF_KNOBS.md for the full menu + drawbacks.
+              refinementStrategy: "best-available",
+              maxRequests: 16,
+              // The inner tile layer caches each tile's render pipeline, so
+              // without this a colormap change never reaches loaded tiles.
+              updateTriggers: {
+                renderTile: [mode, ndviColormap, ndviRange[0], ndviRange[1], ndviScale, ndviReversed, colormapTexture],
+              },
+            })
+          : null,
+    }));
+  }, [stacItems, year, board, labels, labelBeforeId, mode, colormapTexture, colormapIndexMap, rgbGain, smoothing, ndviColormap, ndviRange, ndviScale, ndviReversed]);
 
   const initialViewState = {
     longitude: -114.6,
@@ -540,7 +474,7 @@ export default function App() {
         ndviReversed={ndviReversed}
         onNdviReversedChange={setNdviReversed}
         labels={labels}
-        onLabelsChange={setLabels}
+        onToggleLabels={toggleLabels}
         onPickPlace={handlePickPlace}
         searchRef={searchRef}
         hasMarker={marker !== null}
@@ -767,7 +701,7 @@ function InfoPanel({
   ndviReversed,
   onNdviReversedChange,
   labels,
-  onLabelsChange,
+  onToggleLabels,
   onPickPlace,
   searchRef,
   hasMarker,
@@ -786,7 +720,7 @@ function InfoPanel({
   availableYears: readonly number[];
   onYearChange: (y: number) => void;
   error: string | null;
-  stats: LoadStats;
+  stats: StatsSnapshot;
   mode: RenderMode;
   onModeChange: (m: RenderMode) => void;
   rgbGain: number;
@@ -800,7 +734,7 @@ function InfoPanel({
   ndviReversed: boolean;
   onNdviReversedChange: (v: boolean) => void;
   labels: boolean;
-  onLabelsChange: (v: boolean) => void;
+  onToggleLabels: () => void;
   onPickPlace: (r: GeoResult) => void;
   searchRef: React.Ref<HTMLInputElement>;
   hasMarker: boolean;
@@ -815,7 +749,6 @@ function InfoPanel({
   onSmoothingChange: (v: boolean) => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
-  const pending = Math.max(0, sourceCount - stats.loaded - stats.failed);
   const copyFailures = () => {
     const text = stats.failures.map((f) => `${f.url}\n  ${f.err}`).join("\n\n");
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -932,10 +865,10 @@ function InfoPanel({
           }}
         >
           {error
-            ? `STAC error: ${error}`
+            ? error
             : sourceCount === 0
               ? "loading STAC items…"
-              : `${sourceCount} sources · ${stats.loaded} loaded · ${stats.failed} failed · ${pending} pending`}
+              : `${sourceCount} sources · ${stats.loaded} loaded · ${stats.failed} failed${stats.loading > 0 ? ` · ${stats.loading} loading` : ""}`}
         </div>
         <div
           style={{
@@ -962,7 +895,7 @@ function InfoPanel({
           >
             FETCH VIEW
           </Toggle>
-          <Toggle active={labels} onClick={() => onLabelsChange(!labels)}>
+          <Toggle active={labels} onClick={onToggleLabels}>
             LABELS {labels ? "ON" : "OFF"}
           </Toggle>
           <Toggle
@@ -1318,9 +1251,11 @@ function NumBox({
   // Keep the field in sync when the value changes elsewhere (slider, reset).
   useEffect(() => setText(value.toFixed(2)), [value]);
   const commit = () => {
+    // Back to the current value first: when the commit is empty or clamps to
+    // what the value already is, nothing else would reset the field.
+    setText(value.toFixed(2));
     const v = Number(text);
-    if (Number.isFinite(v)) onChange(Math.max(min, Math.min(max, v)));
-    else setText(value.toFixed(2));
+    if (text.trim() !== "" && Number.isFinite(v)) onChange(Math.max(min, Math.min(max, v)));
   };
   return (
     <input
@@ -1394,8 +1329,14 @@ function ColormapBar({ name, reversed }: { name: NdviColormap; reversed: boolean
         ctx.translate(canvas.width, 0);
         ctx.scale(-1, 1);
       }
+      // One sprite row stretched tall: smoothing would blend in its neighbors.
+      ctx.imageSmoothingEnabled = false;
       ctx.drawImage(img, 0, row, 256, 1, 0, 0, canvas.width, canvas.height);
       ctx.restore();
+    };
+    // A slow image must not paint over a colormap picked after it.
+    return () => {
+      img.onload = null;
     };
   }, [name, reversed]);
   return (
@@ -1433,6 +1374,12 @@ function DrawBbox({
   onComplete: (bbox: [number, number, number, number]) => void;
 }) {
   const [rect, setRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  // Held in a ref: App re-renders during a drag (load counts, zoom), and a new
+  // callback in the effect's deps would tear the drag down.
+  const onCompleteRef = useRef(onComplete);
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  });
 
   useEffect(() => {
     if (!active) return;
@@ -1441,38 +1388,44 @@ function DrawBbox({
 
     map.dragPan.disable();
     map.getCanvas().style.cursor = "crosshair";
-    let start: { x: number; y: number; lng: number; lat: number } | null = null;
+    let start: { lng: number; lat: number } | null = null;
+    let end = { lng: 0, lat: 0 };
 
-    const down = (e: any) => {
-      start = { x: e.point.x, y: e.point.y, lng: e.lngLat.lng, lat: e.lngLat.lat };
+    const down = (e: MapMouseEvent) => {
+      if (e.originalEvent.button !== 0) return;
+      start = { lng: e.lngLat.lng, lat: e.lngLat.lat };
+      end = start;
       setRect({ x0: e.point.x, y0: e.point.y, x1: e.point.x, y1: e.point.y });
     };
-    const move = (e: any) => {
+    const move = (e: MapMouseEvent) => {
       if (!start) return;
+      end = { lng: e.lngLat.lng, lat: e.lngLat.lat };
       setRect((r) => (r ? { ...r, x1: e.point.x, y1: e.point.y } : r));
     };
-    const up = (e: any) => {
+    const up = () => {
       if (!start) return;
-      const w = Math.min(start.lng, e.lngLat.lng);
-      const east = Math.max(start.lng, e.lngLat.lng);
-      const s = Math.min(start.lat, e.lngLat.lat);
-      const n = Math.max(start.lat, e.lngLat.lat);
+      const w = Math.min(start.lng, end.lng);
+      const east = Math.max(start.lng, end.lng);
+      const s = Math.min(start.lat, end.lat);
+      const n = Math.max(start.lat, end.lat);
       start = null;
       setRect(null);
-      if (east - w > 1e-4 && n - s > 1e-4) onComplete([w, s, east, n]);
+      if (east - w > 1e-4 && n - s > 1e-4) onCompleteRef.current([w, s, east, n]);
     };
 
     map.on("mousedown", down);
     map.on("mousemove", move);
-    map.on("mouseup", up);
+    // On the window, so a drag released over the panel still ends.
+    window.addEventListener("mouseup", up);
     return () => {
       map.off("mousedown", down);
       map.off("mousemove", move);
-      map.off("mouseup", up);
+      window.removeEventListener("mouseup", up);
       map.dragPan.enable();
       map.getCanvas().style.cursor = "";
+      setRect(null);
     };
-  }, [active, mapRef, onComplete]);
+  }, [active, mapRef]);
 
   if (!rect) return null;
   const left = Math.min(rect.x0, rect.x1);

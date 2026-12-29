@@ -17,9 +17,9 @@ export const PlaceSearch = forwardRef<HTMLInputElement, { onPick: (r: GeoResult)
   const inputRef = useRef<HTMLInputElement>(null);
   // Expose the input so a global "/" shortcut can focus it from App.
   useImperativeHandle(ref, () => inputRef.current as HTMLInputElement, []);
-  // Set when we fill the input from a selection, so the debounce effect below
-  // doesn't re-search and reopen the dropdown after the user has picked.
-  const skipSearch = useRef(false);
+  // The label of a picked result, so the debounce effect below doesn't search
+  // for it again and reopen the dropdown. Cleared on the next edit.
+  const picked = useRef<string | null>(null);
 
   const clear = () => {
     setQ("");
@@ -32,10 +32,7 @@ export const PlaceSearch = forwardRef<HTMLInputElement, { onPick: (r: GeoResult)
   // Photon's free endpoint discourages a per-keystroke storm: wait 350ms after
   // typing stops and require >=3 chars.
   useEffect(() => {
-    if (skipSearch.current) {
-      skipSearch.current = false;
-      return;
-    }
+    if (picked.current === q) return;
     if (q.trim().length < 3) {
       setResults([]);
       return;
@@ -47,22 +44,26 @@ export const PlaceSearch = forwardRef<HTMLInputElement, { onPick: (r: GeoResult)
         .then((r) => {
           setResults(r);
           setActive(-1);
-          setOpen(true);
+          setOpen(document.activeElement === inputRef.current);
         })
         .catch((err) => {
           if (err.name !== "AbortError") console.warn("[geocode]", err);
         })
-        .finally(() => setBusy(false));
+        .finally(() => {
+          if (!ac.signal.aborted) setBusy(false);
+        });
     }, 350);
     return () => {
       clearTimeout(t);
       ac.abort();
+      // A search canceled before it starts never reaches `finally` above.
+      setBusy(false);
     };
   }, [q]);
 
   const choose = (r: GeoResult) => {
     onPick(r);
-    skipSearch.current = true;
+    picked.current = r.label;
     setQ(r.label);
     setResults([]);
     setOpen(false);
@@ -90,7 +91,6 @@ export const PlaceSearch = forwardRef<HTMLInputElement, { onPick: (r: GeoResult)
       if (open && results.length > 0) {
         setOpen(false);
       } else {
-        skipSearch.current = true;
         setQ("");
         setResults([]);
         setActive(-1);
@@ -106,7 +106,10 @@ export const PlaceSearch = forwardRef<HTMLInputElement, { onPick: (r: GeoResult)
         type="text"
         value={q}
         placeholder="search a place…"
-        onChange={(e) => setQ(e.target.value)}
+        onChange={(e) => {
+          picked.current = null;
+          setQ(e.target.value);
+        }}
         onKeyDown={onKeyDown}
         onFocus={() => results.length > 0 && setOpen(true)}
         onBlur={() => setTimeout(() => setOpen(false), 150)}

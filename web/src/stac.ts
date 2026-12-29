@@ -51,6 +51,19 @@ type StacFeatureCollection = {
   links?: { rel: string; href: string }[];
 };
 
+/**
+ * Bring a [W,S,E,N] box into the ranges STAC accepts. The map can be panned
+ * onto another copy of the world, where longitudes run past 180. A box across
+ * the antimeridian comes back with W > E, as GeoJSON defines it.
+ */
+export function normalizeBbox([w, s, e, n]: [number, number, number, number]): [number, number, number, number] {
+  const lat = (v: number) => Math.max(-90, Math.min(90, v));
+  if (e - w >= 360) return [-180, lat(s), 180, lat(n)];
+  const lng = (v: number) => v - 360 * Math.floor((v + 180) / 360);
+  // Mirrored for the east edge, so that 180 stays 180.
+  return [lng(w), lat(s), -lng(-e), lat(n)];
+}
+
 export type FetchOptions = {
   /** Datetime interval in RFC3339, e.g. "2024-01-01T00:00:00Z/2024-12-31T23:59:59Z" */
   datetime: string;
